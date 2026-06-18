@@ -1,19 +1,58 @@
 use async_nats::jetstream;
 use futures::StreamExt;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Database, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    entity::prelude::*, ActiveModelTrait, ColumnTrait, Database, EntityTrait, QueryFilter, Set,
+};
 use serde_json::Value;
-use solana_client::rpc_client::RpcClient;
-use std::str::FromStr;
 use tracing::{error, info, Level};
 
-// Подключаем сущности из нашей общей библиотеки баз данных
-use credox_database::{transactions, user_connections, users};
+// ====================================================================
+// ВСТРОЕННЫЕ СУЩНОСТИ SEAORM
+// ====================================================================
+pub mod transactions {
+    use super::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "transactions")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub tx_signature: String,
+        pub wallet_address: String,
+        pub counterparty: String,
+        pub tx_type: String,
+        pub amount_lamports: i64,
+        pub block_time: i64,
+        pub slot: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
 
+pub mod user_connections {
+    use super::*;
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "user_connections")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub source_wallet: String,
+        pub destination_wallet: String,
+        pub total_volume_lamports: i64,
+        pub connection_risk_weight: f32,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+// ====================================================================
+// ГЛАВНЫЙ АСИНХРОННЫЙ КОД КОЛЛЕКТОРА
+// ====================================================================
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
 
-    // 1. Инициализируем коннекты к PostgreSQL, NATS и ноде Agave Core
+    // 1. Коннектимся к базам и очередям
     let db_url = "postgres://credox_admin:credox_secure_pass@localhost:5432/credox_ledger";
     let db = Database::connect(db_url).await?;
     info!("Успешно подключились к PostgreSQL.");
@@ -21,9 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let nats_client = async_nats::connect("nats://127.0.0.1:4222").await?;
     let js = jetstream::new(nats_client);
 
-    let rpc_client = RpcClient::new("http://127.0.0.1:8899".to_string());
-
-    // 2. Настраиваем стрим и потребителя в NATS JetStream
+    // 2. Настраиваем стрим
     let stream = js
         .get_or_create_stream(jetstream::stream::Config {
             name: "CREDOX_STREAM".to_string(),
@@ -42,15 +79,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
 
-    info!("Collector запущен. Ожидаем исторический датасет блокчейна из NATS...");
+    info!("Collector запущен. Слушаем шину NATS JetStream...");
     let mut messages = consumer.messages().await?;
 
-    // 3. БЕСКОНЕЧНЫЙ ЦИКЛ ОБРАБОТКИ СОБЫТИЙ ИЗ ОЧЕРЕДИ
+    // 3. ЦИКЛ ОБРАБОТКИ
     while let Some(msg_result) = messages.next().await {
         let msg = match msg_result {
             Ok(m) => m,
             Err(e) => {
-                error!("Ошибка получения сообщения из NATS: {:?}", e);
+                error!("Ошибка NATS: {:?}", e);
                 continue;
             }
         };
@@ -62,23 +99,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tx_type = payload["type"].as_str().unwrap_or_default();
         let amount = payload["amount"].as_u64().unwrap_or(0) as i64;
 
-        // --- ВЕРИФИКАЦИЯ ДАННЫХ ПО RPC ---
-        // Исключаем пустые события инициализации аккаунтов
-        if tx_type != "ACCOUNT_CREATED" && !tx_signature.is_empty() {
-            if let Ok(sig_obj) = solana_sdk::signature::Signature::from_str(tx_signature) {
-                if let Ok(tx_info) = rpc_client.get_transaction(
-                    &sig_obj,
-                    solana_client::rpc_config::RpcTransactionConfig::default(),
-                ) {
-                    info!(
-                        "RPC Верификация успешна! Сигнатура: {}, Слот: {}",
-                        tx_signature, tx_info.slot
-                    );
-                }
-            }
-        }
+        info!(
+            "Обработка события из очереди. Тип: {}, Кошелек: {}",
+            tx_type, wallet_address
+        );
 
-        // 4. СОХРАНЯЕМ ТРАНЗАКЦИЮ В RELATIONAL DB (POSTGRESQL)
+        // Запись транзакции в базу PostgreSQL
         let tx_model = transactions::ActiveModel {
             tx_signature: Set(tx_signature.to_string()),
             wallet_address: Set(wallet_address.to_string()),
@@ -86,17 +112,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tx_type: Set(tx_type.to_string()),
             amount_lamports: Set(amount),
             block_time: Set(payload["timestamp"].as_i64().unwrap_or(0)),
-            slot: Set(0), // На этапе MVP достаточно block_time, но можно вытащить и слот
+            slot: Set(0),
         };
         let _ = transactions::Entity::insert(tx_model)
             .on_conflict_do_nothing()
             .exec(&db)
             .await;
 
-        // 5. ЛОГИКА ГРАФА СВЯЗЕЙ (МЕГА-ПОНТ: БОРИС -> АННА)
+        // Поиск ребер графа рисков (Борис -> Анна)
         if tx_type == "TRANSFER_OUT" && !counterparty.is_empty() {
             info!(
-                "Обнаружено ребро графа рисков: {} шлет средства -> {}",
+                "🔥 ГРАФ ТРИГГЕР: Обнаружена связь кошельков в транзакциях! {} -> {}",
                 wallet_address, counterparty
             );
 
@@ -116,14 +142,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     source_wallet: Set(wallet_address.to_string()),
                     destination_wallet: Set(counterparty.to_string()),
                     total_volume_lamports: Set(amount),
-                    connection_risk_weight: Set(0.0), // Рассчитает риск-менеджер
-                    ..Default::default()
+                    connection_risk_weight: Set(0.0),
                 };
                 user_connections::Entity::insert(new_conn).exec(&db).await?;
             }
         }
 
-        // Подтверждаем NATS, что ивент успешно обработан и его можно убрать из стрима
         msg.ack().await?;
     }
 
