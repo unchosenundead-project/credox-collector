@@ -1,0 +1,22 @@
+[package]
+name = "credox-collector"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1.38", features = ["full"] }
+async-nats = "0.35"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Будем запрашивать данные по RPC у нашей ноды Agave
+solana-client = "1.18.26"
+solana-sdk = "1.18.26"
+solana-transaction-status = "1.18.26"
+
+# ORM для PostgreSQL
+sea-orm = { version = "0.12", features = ["runtime-tokio-native-tls", "sqlx-postgres", "macros"] }
+credox-database = { path = "../../libs/database" } # Путь к общим моделям БД
