@@ -1,7 +1,15 @@
 use async_nats::jetstream;
 use futures::StreamExt;
 use sea_orm::{
-    entity::prelude::*, ActiveModelTrait, ColumnTrait, Database, EntityTrait, QueryFilter, Set,
+    entity::prelude::*,
+    sea_query::OnConflict, // Использовать для обработки конфликтов вставки
+    ActiveModelTrait,
+    ActiveValue::NotSet, // Использовать для автоинкрементных полей
+    ColumnTrait,
+    Database,
+    EntityTrait,
+    QueryFilter,
+    Set,
 };
 use serde_json::Value;
 use tracing::{error, info, Level};
@@ -104,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tx_type, wallet_address
         );
 
-        // Запись транзакции в базу PostgreSQL
+        // Запись транзакции в базу PostgreSQL с каноничным игнорированием дубликатов
         let tx_model = transactions::ActiveModel {
             tx_signature: Set(tx_signature.to_string()),
             wallet_address: Set(wallet_address.to_string()),
@@ -114,8 +122,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             block_time: Set(payload["timestamp"].as_i64().unwrap_or(0)),
             slot: Set(0),
         };
+
         let _ = transactions::Entity::insert(tx_model)
-            .on_conflict_do_nothing()
+            .on_conflict(
+                OnConflict::column(transactions::Column::TxSignature)
+                    .do_nothing()
+                    .to_owned(),
+            )
             .exec(&db)
             .await;
 
@@ -138,7 +151,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Set(active_conn.total_volume_lamports.unwrap() + amount);
                 active_conn.update(&db).await?;
             } else {
+                // Добавили поле id с явным NotSet, чтобы сработал SERIAL инкремент Postgres
                 let new_conn = user_connections::ActiveModel {
+                    id: NotSet,
                     source_wallet: Set(wallet_address.to_string()),
                     destination_wallet: Set(counterparty.to_string()),
                     total_volume_lamports: Set(amount),
@@ -148,7 +163,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        msg.ack().await?;
+        // Явно мапим ошибку ack() в строковое представление, убирая конфликт трейтов Result
+        msg.ack().await.map_err(|e| format!("{:?}", e))?;
     }
 
     Ok(())
