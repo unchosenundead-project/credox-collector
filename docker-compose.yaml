@@ -1,0 +1,19 @@
+version: '3.8'
+
+services:
+  credox-collector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: credox-collector
+    restart: always
+    environment:
+      - DATABASE_URL=postgres://credox_admin:credox_secure_pass@192.168.0.108:5432/credox_ledger
+      - NATS_URL=nats://192.168.0.108:4222
+    networks:
+      - credox-external
+
+networks:
+  credox-external:
+    external: true
+    name: credox-network
