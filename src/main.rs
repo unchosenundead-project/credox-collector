@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::connect(db_url).await?;
     info!("Успешно подключились к PostgreSQL.");
 
-    let nats_client = async_nats::connect("nats://127.0.0.1:4222").await?;
+    let nats_client = async_nats::connect("nats://credox-nats:4222").await?;
     let js = jetstream::new(nats_client);
 
     // 2. Настраиваем стрим
